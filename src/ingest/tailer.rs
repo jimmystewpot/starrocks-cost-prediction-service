@@ -1,16 +1,97 @@
 use crate::ingest::parser::parse_features_log_line;
 use crate::storage::sqlite::SqliteStore;
 use crate::types::TelemetrySample;
+use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 pub const MAX_LINES_PER_POLL: usize = 5_000;
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 
+pub trait CheckpointStore {
+    fn get_checkpoint(&self, file_path: &str) -> std::io::Result<Option<(u64, u64)>>;
+    fn set_checkpoint(&self, file_path: &str, inode: u64, byte_offset: u64) -> std::io::Result<()>;
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct FileCheckpointPayload {
+    file_path: String,
+    inode: u64,
+    byte_offset: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileCheckpointStore {
+    path: PathBuf,
+}
+
+impl FileCheckpointStore {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl CheckpointStore for FileCheckpointStore {
+    fn get_checkpoint(&self, file_path: &str) -> std::io::Result<Option<(u64, u64)>> {
+        if !self.path.exists() {
+            return Ok(None);
+        }
+        let raw = match std::fs::read(&self.path) {
+            Ok(b) => b,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        match serde_json::from_slice::<FileCheckpointPayload>(&raw) {
+            Ok(parsed) if parsed.file_path == file_path => {
+                Ok(Some((parsed.inode, parsed.byte_offset)))
+            }
+            Ok(_) => Ok(None),
+            Err(err) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    error = %err,
+                    "ignoring corrupt checkpoint file; resetting tailer offset to 0"
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    fn set_checkpoint(&self, file_path: &str, inode: u64, byte_offset: u64) -> std::io::Result<()> {
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let payload = FileCheckpointPayload {
+            file_path: file_path.to_string(),
+            inode,
+            byte_offset,
+        };
+        let encoded = serde_json::to_vec(&payload).map_err(std::io::Error::other)?;
+        let tmp_path = self.path.with_extension("json.tmp");
+        {
+            let mut file = File::create(&tmp_path)?;
+            file.write_all(&encoded)?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp_path, &self.path)?;
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub struct TailBatch {
     pub samples: Vec<TelemetrySample>,
+    pub inode: u64,
+    pub new_offset: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawTailBatch {
+    pub payload: String,
+    pub line_count: usize,
     pub inode: u64,
     pub new_offset: u64,
 }
@@ -160,6 +241,121 @@ impl FileTailer {
         store
             .set_file_checkpoint(&path_key, batch.inode, batch.new_offset)
             .map_err(std::io::Error::other)
+    }
+
+    pub fn read_raw_lines_batch<C: CheckpointStore>(
+        log_path: &Path,
+        store: &C,
+        max_lines: usize,
+        max_batch_bytes: usize,
+        max_line_bytes: usize,
+    ) -> Result<Option<RawTailBatch>, std::io::Error> {
+        let mut file = File::open(log_path)?;
+        let meta = file.metadata()?;
+        let current_inode = file_inode(&meta);
+        let file_len = meta.len();
+
+        let path_key = log_path.to_string_lossy();
+        let saved = store.get_checkpoint(&path_key)?;
+
+        let start_offset = match saved {
+            Some((saved_inode, saved_offset))
+                if saved_inode == current_inode && file_len >= saved_offset =>
+            {
+                saved_offset
+            }
+            _ => 0,
+        };
+        let mut offset = start_offset;
+
+        if file_len == offset {
+            if saved != Some((current_inode, offset)) {
+                store.set_checkpoint(&path_key, current_inode, offset)?;
+            }
+            return Ok(None);
+        }
+
+        file.seek(SeekFrom::Start(offset))?;
+        let mut reader = BufReader::new(file);
+        let mut line_buf = Vec::new();
+        let mut payload = String::new();
+        let line_limit = max_lines.max(1);
+        let batch_byte_limit = max_batch_bytes.max(64);
+        let byte_limit = max_line_bytes.max(64);
+        let mut line_count = 0usize;
+
+        while line_count < line_limit {
+            line_buf.clear();
+            let bytes_read = (&mut reader)
+                .take((byte_limit + 1) as u64)
+                .read_until(b'\n', &mut line_buf)?;
+            if bytes_read == 0 {
+                break;
+            }
+            if bytes_read > byte_limit && !line_buf.ends_with(b"\n") {
+                let mut discard = Vec::new();
+                let mut skipped = bytes_read as u64;
+                let mut hit_newline = false;
+                loop {
+                    discard.clear();
+                    let n = (&mut reader).take(65_536).read_until(b'\n', &mut discard)?;
+                    if n == 0 {
+                        break;
+                    }
+                    skipped += n as u64;
+                    if discard.ends_with(b"\n") {
+                        hit_newline = true;
+                        break;
+                    }
+                }
+                if !hit_newline {
+                    break;
+                }
+                offset += skipped;
+                tracing::warn!(
+                    path = %path_key,
+                    skipped_bytes = skipped,
+                    "skipping oversized features log line"
+                );
+                continue;
+            }
+            if !line_buf.ends_with(b"\n") {
+                // Partial trailing line; do not advance checkpoint until newline arrives.
+                break;
+            }
+
+            let line_str = String::from_utf8_lossy(&line_buf);
+            if line_count > 0 && payload.len() + line_str.len() > batch_byte_limit {
+                // Defer this line to the next batch without advancing offset past it.
+                break;
+            }
+
+            offset += bytes_read as u64;
+            if !line_str.trim().is_empty() {
+                payload.push_str(&line_str);
+                line_count += 1;
+            }
+        }
+
+        if offset == start_offset {
+            return Ok(None);
+        }
+
+        Ok(Some(RawTailBatch {
+            payload,
+            line_count,
+            inode: current_inode,
+            new_offset: offset,
+        }))
+    }
+
+    pub fn commit_raw_batch<C: CheckpointStore>(
+        log_path: &Path,
+        store: &C,
+        batch: &RawTailBatch,
+    ) -> Result<(), std::io::Error> {
+        let path_key = log_path.to_string_lossy();
+        store.set_checkpoint(&path_key, batch.inode, batch.new_offset)
     }
 }
 
@@ -321,5 +517,84 @@ mod tests {
             .unwrap()
             .expect("should read batch with skipped lines");
         assert!(batch2.samples.is_empty());
+    }
+
+    #[test]
+    fn test_file_checkpoint_store_roundtrip_and_corrupt_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let ckpt_path = dir.path().join("nested").join("checkpoint.json");
+        let store = FileCheckpointStore::new(ckpt_path.clone());
+
+        assert_eq!(
+            store.get_checkpoint("/var/log/fe.features.log").unwrap(),
+            None
+        );
+
+        store
+            .set_checkpoint("/var/log/fe.features.log", 42, 1024)
+            .unwrap();
+        assert_eq!(
+            store.get_checkpoint("/var/log/fe.features.log").unwrap(),
+            Some((42, 1024))
+        );
+        // Different file_path does not match stored checkpoint
+        assert_eq!(store.get_checkpoint("/var/log/other.log").unwrap(), None);
+
+        // Corrupt JSON recovers gracefully to None instead of erroring
+        std::fs::write(&ckpt_path, b"{corrupt json").unwrap();
+        assert_eq!(
+            store.get_checkpoint("/var/log/fe.features.log").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn test_read_raw_lines_batch_respects_byte_limit_partial_lines_and_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let ckpt_store = FileCheckpointStore::new(dir.path().join("ckpt.json"));
+        let log_path = dir.path().join("fe.features.log");
+
+        let l1 = "digest=r1|memCostBytes=100\n";
+        let l2 = "digest=r2|memCostBytes=200\n";
+        let l3 = "digest=r3|memCostBytes=300\n";
+        let partial = "digest=r4|memCostBytes=400";
+        std::fs::write(&log_path, format!("{l1}{l2}{l3}{partial}")).unwrap();
+
+        // Cap batch bytes to fit exactly 2 lines (l1 + l2 = 54 bytes, l3 would be 81 > 60)
+        let b1 = FileTailer::read_raw_lines_batch(&log_path, &ckpt_store, 10, 60, 1024)
+            .unwrap()
+            .expect("first raw batch");
+        assert_eq!(b1.line_count, 2);
+        assert_eq!(b1.payload, format!("{l1}{l2}"));
+        // Checkpoint not committed yet
+        assert_eq!(
+            ckpt_store
+                .get_checkpoint(&log_path.to_string_lossy())
+                .unwrap(),
+            None
+        );
+
+        FileTailer::commit_raw_batch(&log_path, &ckpt_store, &b1).unwrap();
+
+        // Second batch gets l3 only (partial held back without newline)
+        let b2 = FileTailer::read_raw_lines_batch(&log_path, &ckpt_store, 10, 60, 1024)
+            .unwrap()
+            .expect("second raw batch");
+        assert_eq!(b2.line_count, 1);
+        assert_eq!(b2.payload, l3);
+        FileTailer::commit_raw_batch(&log_path, &ckpt_store, &b2).unwrap();
+
+        // Third poll sees only partial line -> returns None (no complete lines)
+        let b3 = FileTailer::read_raw_lines_batch(&log_path, &ckpt_store, 10, 60, 1024).unwrap();
+        assert!(b3.is_none());
+
+        // Simulate Log4j2 rotation/truncation with shorter content -> resets to offset 0
+        let rotated = "digest=rot1|memCostBytes=500\n";
+        std::fs::write(&log_path, rotated).unwrap();
+        let b4 = FileTailer::read_raw_lines_batch(&log_path, &ckpt_store, 10, 1024, 1024)
+            .unwrap()
+            .expect("rotated batch");
+        assert_eq!(b4.line_count, 1);
+        assert_eq!(b4.payload, rotated);
     }
 }

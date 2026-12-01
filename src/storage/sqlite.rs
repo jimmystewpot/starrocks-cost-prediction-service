@@ -312,6 +312,18 @@ impl SqliteStore {
     }
 }
 
+impl crate::ingest::tailer::CheckpointStore for SqliteStore {
+    fn get_checkpoint(&self, file_path: &str) -> std::io::Result<Option<(u64, u64)>> {
+        self.get_file_checkpoint(file_path)
+            .map_err(std::io::Error::other)
+    }
+
+    fn set_checkpoint(&self, file_path: &str, inode: u64, byte_offset: u64) -> std::io::Result<()> {
+        self.set_file_checkpoint(file_path, inode, byte_offset)
+            .map_err(std::io::Error::other)
+    }
+}
+
 fn decode_dense_features(blob: &[u8]) -> Result<DenseFeatureVector, StorageError> {
     if blob.len() == DENSE_FEATURE_DIM * 8 {
         let mut features = [0.0_f64; DENSE_FEATURE_DIM];
