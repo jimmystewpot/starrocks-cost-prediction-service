@@ -1,0 +1,125 @@
+# Central Receiver & Trainer for multi-FE StarRocks deployments.
+# Runs a single writer/trainer instance backed by a PersistentVolumeClaim (SQLite WAL).
+# All FE sidecars forward fe.features.log batches here and pull versioned ModelSnapshots via ETag.
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: starrocks-cost-predictor-central-data
+  labels:
+    app.kubernetes.io/name: starrocks-cost-predictor
+    app.kubernetes.io/component: central
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: starrocks-cost-predictor-central
+  labels:
+    app.kubernetes.io/name: starrocks-cost-predictor
+    app.kubernetes.io/component: central
+spec:
+  replicas: 1
+  # Single SQLite WAL writer on RWO PVC: use Recreate to avoid multi-attach lock contention.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: starrocks-cost-predictor
+      app.kubernetes.io/component: central
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: starrocks-cost-predictor
+        app.kubernetes.io/component: central
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+        - name: cost-predictor-central
+          image: starrocks-cost-predictor:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: SR_PREDICTOR_MODE
+              value: "central"
+            # Both bind ports are selectable via environment variables.
+            - name: SR_PREDICTOR_BIND_ADDR
+              value: "0.0.0.0:8080"
+            - name: SR_PREDICTOR_ADMIN_BIND_ADDR
+              value: "0.0.0.0:9090"
+            - name: SR_PREDICTOR_DB_PATH
+              value: "/data/cost_predictor.db"
+            - name: SR_PREDICTOR_RETRAIN_INTERVAL_SECS
+              value: "300"
+            - name: SR_PREDICTOR_SNAPSHOT_PUBLISH_INTERVAL_SECS
+              value: "30"
+            - name: RUST_LOG
+              value: "info"
+            # Optional defense-in-depth Bearer token (leave unset when relying solely on service mesh mTLS):
+            # - name: SR_PREDICTOR_AUTH_TOKEN
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: starrocks-cost-predictor-auth
+            #       key: token
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: admin
+              containerPort: 9090
+              protocol: TCP
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          readinessProbe:
+            httpGet:
+              path: /health_check
+              port: admin
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health_check
+              port: admin
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "256Mi"
+            limits:
+              cpu: "2"
+              memory: "1Gi"
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: starrocks-cost-predictor-central-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: starrocks-cost-predictor-central
+  labels:
+    app.kubernetes.io/name: starrocks-cost-predictor
+    app.kubernetes.io/component: central
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: starrocks-cost-predictor
+    app.kubernetes.io/component: central
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+    - name: admin
+      port: 9090
+      targetPort: admin
+      protocol: TCP

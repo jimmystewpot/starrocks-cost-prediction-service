@@ -1,8 +1,9 @@
 use crate::api::AppState;
 use axum::{
     Json,
+    body::Bytes,
     extract::State,
-    http::{StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::IntoResponse,
 };
 use serde::{Deserialize, Serialize};
@@ -22,9 +23,96 @@ pub async fn handle_models_status(State(state): State<Arc<AppState>>) -> impl In
     (StatusCode::OK, Json(state.engine.status()))
 }
 
+fn etag_matches_if_none_match(if_none_match: &str, current_etag: &str) -> bool {
+    let trimmed = if_none_match.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    trimmed.split(',').any(|candidate| {
+        let c = candidate.trim();
+        let c_unweak = c.strip_prefix("W/").unwrap_or(c);
+        c == current_etag || c_unweak == current_etag
+    })
+}
+
+pub async fn handle_models_snapshot(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(ref slot) = state.published_snapshot else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "snapshot publishing is disabled in sidecar mode" })),
+        )
+            .into_response();
+    };
+
+    let snap = slot.load();
+    let etag_hdr = HeaderValue::from_str(&snap.etag)
+        .unwrap_or_else(|_| HeaderValue::from_static("\"invalid\""));
+    let version_hdr = HeaderValue::from_str(&snap.model_version.to_string())
+        .unwrap_or_else(|_| HeaderValue::from_static("0"));
+
+    if let Some(inm) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        && etag_matches_if_none_match(inm, &snap.etag)
+    {
+        state
+            .snapshot_not_modified_total
+            .fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag_hdr),
+                (
+                    header::HeaderName::from_static("x-model-version"),
+                    version_hdr,
+                ),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            ],
+        )
+            .into_response();
+    }
+
+    state.snapshot_served_total.fetch_add(1, Ordering::Relaxed);
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/x-msgpack"),
+            ),
+            (header::ETAG, etag_hdr),
+            (
+                header::HeaderName::from_static("x-model-version"),
+                version_hdr,
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        Bytes::copy_from_slice(&snap.bytes),
+    )
+        .into_response()
+}
+
 pub async fn handle_admin_retrain(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let engine = state.engine.clone();
-    match tokio::task::spawn_blocking(move || engine.retrain_and_promote()).await {
+    let Some(engine) = state.engine.local_engine().cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "retraining is disabled in sidecar mode" })),
+        )
+            .into_response();
+    };
+    let state_for_refresh = state.clone();
+    match tokio::task::spawn_blocking(move || {
+        let report = engine.retrain_and_promote()?;
+        if report.promoted {
+            let _ = state_for_refresh.refresh_published_snapshot();
+        }
+        Ok::<_, crate::storage::sqlite::StorageError>(report)
+    })
+    .await
+    {
         Ok(Ok(report)) => (StatusCode::OK, Json(report)).into_response(),
         Ok(Err(err)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -269,6 +357,143 @@ pub async fn handle_metrics(State(state): State<Arc<AppState>>) -> impl IntoResp
     let _ = writeln!(
         out,
         "starrocks_cost_predictor_predict_latency_ns_count {lat_cnt}"
+    );
+
+    let fwd_batches = state.forward_counters.batches_total.load(Ordering::Relaxed);
+    let fwd_lines = state.forward_counters.lines_total.load(Ordering::Relaxed);
+    let fwd_errors = state.forward_counters.errors_total.load(Ordering::Relaxed);
+    let sync_total = state.sync_counters.sync_total.load(Ordering::Relaxed);
+    let sync_errors = state
+        .sync_counters
+        .sync_errors_total
+        .load(Ordering::Relaxed);
+    let sync_last_ts = state
+        .sync_counters
+        .last_sync_epoch_secs
+        .load(Ordering::Relaxed);
+    let snap_served = state.snapshot_served_total.load(Ordering::Relaxed);
+    let snap_not_mod = state.snapshot_not_modified_total.load(Ordering::Relaxed);
+    let snap_size_bytes = state
+        .published_snapshot
+        .as_ref()
+        .map(|s| s.load().bytes.len())
+        .unwrap_or(0);
+
+    let _ = writeln!(
+        out,
+        "# HELP starrocks_cost_predictor_forward_batches_total Total feature log batches forwarded to central"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE starrocks_cost_predictor_forward_batches_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "starrocks_cost_predictor_forward_batches_total {fwd_batches}"
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP starrocks_cost_predictor_forward_lines_total Total feature log lines forwarded to central"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE starrocks_cost_predictor_forward_lines_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "starrocks_cost_predictor_forward_lines_total {fwd_lines}"
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP starrocks_cost_predictor_forward_errors_total Total sidecar feature forwarding errors"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE starrocks_cost_predictor_forward_errors_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "starrocks_cost_predictor_forward_errors_total {fwd_errors}"
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP starrocks_cost_predictor_snapshot_sync_total Total model snapshots synced from central"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE starrocks_cost_predictor_snapshot_sync_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "starrocks_cost_predictor_snapshot_sync_total {sync_total}"
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP starrocks_cost_predictor_snapshot_sync_errors_total Total sidecar snapshot sync errors"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE starrocks_cost_predictor_snapshot_sync_errors_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "starrocks_cost_predictor_snapshot_sync_errors_total {sync_errors}"
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP starrocks_cost_predictor_snapshot_last_sync_timestamp_seconds Unix epoch seconds of last successful snapshot sync"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE starrocks_cost_predictor_snapshot_last_sync_timestamp_seconds gauge"
+    );
+    let _ = writeln!(
+        out,
+        "starrocks_cost_predictor_snapshot_last_sync_timestamp_seconds {sync_last_ts}"
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP starrocks_cost_predictor_snapshot_served_total Total model snapshot payloads served to sidecars"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE starrocks_cost_predictor_snapshot_served_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "starrocks_cost_predictor_snapshot_served_total {snap_served}"
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP starrocks_cost_predictor_snapshot_not_modified_total Total 304 Not Modified snapshot responses"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE starrocks_cost_predictor_snapshot_not_modified_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "starrocks_cost_predictor_snapshot_not_modified_total {snap_not_mod}"
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP starrocks_cost_predictor_snapshot_size_bytes Serialized byte size of latest published model snapshot"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE starrocks_cost_predictor_snapshot_size_bytes gauge"
+    );
+    let _ = writeln!(
+        out,
+        "starrocks_cost_predictor_snapshot_size_bytes {snap_size_bytes}"
     );
 
     (

@@ -48,9 +48,11 @@ pub async fn handle_predict_csv(
     match parse_predict_csv(csv_str) {
         Ok(plan) => {
             let pred = state.engine.predict(&plan, true);
-            state
-                .inflight
-                .record_prediction(pred.predicted_mem_bytes_p90, plan);
+            if state.engine.local_engine().is_some() {
+                state
+                    .inflight
+                    .record_prediction(pred.predicted_mem_bytes_p90, plan);
+            }
             state.observe_latency_ns(start.elapsed().as_nanos() as u64);
             (StatusCode::OK, pred.predicted_mem_bytes_p90.to_string())
         }
@@ -135,9 +137,11 @@ pub async fn handle_v1_predict(
     match plan_res {
         Ok(plan) => {
             let pred = state.engine.predict(&plan, false);
-            state
-                .inflight
-                .record_prediction(pred.predicted_mem_bytes_p90, plan);
+            if state.engine.local_engine().is_some() {
+                state
+                    .inflight
+                    .record_prediction(pred.predicted_mem_bytes_p90, plan);
+            }
             state.observe_latency_ns(start.elapsed().as_nanos() as u64);
             (StatusCode::OK, Json(pred)).into_response()
         }

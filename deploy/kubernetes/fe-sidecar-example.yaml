@@ -1,0 +1,120 @@
+# Example StarRocks FE StatefulSet with a co-located cost-predictor sidecar.
+#
+# Key properties:
+# - StarRocks FE calls POST http://127.0.0.1:8080/predict_csv over pod loopback
+#   (sub-millisecond RTT, bypasses service mesh proxy on the compile hot path, no auth header needed).
+# - The sidecar exposes /metrics, /v1/models/status, /v1/admin/circuit-breaker, and /health_check
+#   on 0.0.0.0:9090 so kubelet probes and Prometheus can reach it on the Pod IP.
+# - The sidecar mounts the FE log volume read-only to tail fe.features.log and forwards raw lines
+#   to starrocks-cost-predictor-central:8080, while pulling versioned ModelSnapshots via ETag.
+# - Service mesh mTLS + AuthorizationPolicy secures sidecar <-> central traffic; optionally mount
+#   SR_PREDICTOR_AUTH_TOKEN from a Secret for defense-in-depth.
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: starrocks-fe
+  labels:
+    app.kubernetes.io/name: starrocks-fe
+spec:
+  serviceName: starrocks-fe
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: starrocks-fe
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: starrocks-fe
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+        - name: starrocks-fe
+          image: starrocks/fe-ubuntu:latest
+          # Configure fe.conf with:
+          #   enable_plan_feature_collection = true
+          #   query_cost_prediction_service_address = "http://127.0.0.1:8080"
+          #   query_cost_predictor_healthchk_interval = 30
+          #   enable_query_cost_prediction = false  # flip to true AFTER shadow-mode pre-warming
+          ports:
+            - name: http
+              containerPort: 8030
+            - name: rpc
+              containerPort: 9020
+            - name: query
+              containerPort: 9030
+            - name: edit-log
+              containerPort: 9010
+          volumeMounts:
+            - name: fe-logs
+              mountPath: /opt/starrocks/fe/log
+
+        - name: cost-predictor-sidecar
+          image: starrocks-cost-predictor:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: SR_PREDICTOR_MODE
+              value: "sidecar"
+            # Loopback-only inference port (selectable via SR_PREDICTOR_BIND_ADDR)
+            - name: SR_PREDICTOR_BIND_ADDR
+              value: "127.0.0.1:8080"
+            # Pod-IP admin/metrics/probe port (selectable via SR_PREDICTOR_ADMIN_BIND_ADDR)
+            - name: SR_PREDICTOR_ADMIN_BIND_ADDR
+              value: "0.0.0.0:9090"
+            - name: SR_PREDICTOR_CENTRAL_URL
+              value: "http://starrocks-cost-predictor-central:8080"
+            - name: SR_PREDICTOR_FEATURES_LOG_PATH
+              value: "/opt/starrocks/fe/log/fe.features.log"
+            - name: SR_PREDICTOR_CHECKPOINT_PATH
+              value: "/var/lib/cost-predictor/checkpoint.json"
+            - name: SR_PREDICTOR_SNAPSHOT_CACHE_PATH
+              value: "/var/lib/cost-predictor/snapshot.msgpack"
+            - name: SR_PREDICTOR_SNAPSHOT_POLL_INTERVAL_SECS
+              value: "15"
+            - name: SR_PREDICTOR_FORWARD_INTERVAL_MS
+              value: "2000"
+            - name: RUST_LOG
+              value: "info"
+            # Optional Bearer token matching central (if not relying solely on service mesh mTLS):
+            # - name: SR_PREDICTOR_AUTH_TOKEN
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: starrocks-cost-predictor-auth
+            #       key: token
+          ports:
+            - name: predictor-admin
+              containerPort: 9090
+              protocol: TCP
+          volumeMounts:
+            - name: fe-logs
+              mountPath: /opt/starrocks/fe/log
+              readOnly: true
+            - name: predictor-state
+              mountPath: /var/lib/cost-predictor
+          readinessProbe:
+            httpGet:
+              path: /health_check
+              port: predictor-admin
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health_check
+              port: predictor-admin
+            initialDelaySeconds: 5
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "64Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+      volumes:
+        - name: fe-logs
+          emptyDir: {}
+        - name: predictor-state
+          emptyDir: {}
