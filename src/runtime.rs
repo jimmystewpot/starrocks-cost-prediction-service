@@ -38,11 +38,19 @@ impl axum::serve::Listener for NoDelayTcpListener {
 }
 
 pub async fn run_retrain_iteration(state: &Arc<AppState>) -> Result<RetrainReport, StorageError> {
-    let engine = state.engine.clone();
+    let Some(engine) = state.engine.local_engine().cloned() else {
+        return Ok(RetrainReport {
+            promoted: false,
+            model_version: state.engine.status().model_version,
+            training_samples: 0,
+            holdout_metrics: Default::default(),
+        });
+    };
     let report = tokio::task::spawn_blocking(move || engine.retrain_and_promote())
         .await
         .map_err(|err| StorageError::Io(std::io::Error::other(err)))??;
     if report.promoted {
+        let _ = state.refresh_published_snapshot();
         tracing::info!(
             model_version = report.model_version,
             training_samples = report.training_samples,
@@ -54,6 +62,12 @@ pub async fn run_retrain_iteration(state: &Arc<AppState>) -> Result<RetrainRepor
 }
 
 pub async fn run_tailer_iteration(log_path: &Path, state: &Arc<AppState>) -> std::io::Result<u64> {
+    let (Some(engine), Some(store)) = (
+        state.engine.local_engine().cloned(),
+        state.engine.local_store().cloned(),
+    ) else {
+        return Ok(0);
+    };
     let poll_path = log_path.to_path_buf();
     let poll_state = state.clone();
     tokio::task::spawn_blocking(move || {
@@ -62,12 +76,11 @@ pub async fn run_tailer_iteration(log_path: &Path, state: &Arc<AppState>) -> std
         }
         let mut ingested = 0_u64;
         if let Some(batch) =
-            FileTailer::read_batch_with_limit(&poll_path, &poll_state.store, MAX_LINES_PER_POLL)?
+            FileTailer::read_batch_with_limit(&poll_path, &store, MAX_LINES_PER_POLL)?
         {
             if !batch.samples.is_empty() {
                 ingested = batch.samples.len() as u64;
-                let should_retrain = poll_state
-                    .engine
+                let should_retrain = engine
                     .observe_executions_batch(&batch.samples)
                     .map_err(std::io::Error::other)?;
                 poll_state
@@ -77,7 +90,7 @@ pub async fn run_tailer_iteration(log_path: &Path, state: &Arc<AppState>) -> std
                     poll_state.retrain_notify.notify_one();
                 }
             }
-            FileTailer::commit_batch(&poll_path, &poll_state.store, &batch)?;
+            FileTailer::commit_batch(&poll_path, &store, &batch)?;
         }
         Ok(ingested)
     })
@@ -156,9 +169,11 @@ where
         let _ = handle.await;
     }
 
-    tracing::info!("shutting down; persisting latest model snapshot to SQLite");
-    if let Err(err) = state.engine.persist_snapshot() {
-        tracing::warn!(error = %err, "failed to persist model snapshot on shutdown");
+    if let Some(local_engine) = state.engine.local_engine() {
+        tracing::info!("shutting down; persisting latest model snapshot to SQLite");
+        if let Err(err) = local_engine.persist_snapshot() {
+            tracing::warn!(error = %err, "failed to persist model snapshot on shutdown");
+        }
     }
 
     res
@@ -235,7 +250,12 @@ mod tests {
         let _ = tx.send(());
         server_handle.await.unwrap().unwrap();
 
-        let saved_blob = state.store.load_latest_snapshot_blob().unwrap();
+        let saved_blob = state
+            .engine
+            .local_store()
+            .unwrap()
+            .load_latest_snapshot_blob()
+            .unwrap();
         assert!(saved_blob.is_some());
 
         // Also exercise run_with_config on an ephemeral port

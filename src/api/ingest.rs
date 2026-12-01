@@ -23,6 +23,13 @@ pub async fn handle_ingest_features(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> impl IntoResponse {
+    let Some(engine) = state.engine.local_engine().cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "ingestion is disabled in sidecar mode" })),
+        )
+            .into_response();
+    };
     let Ok(_permit) = state.ingest_semaphore.clone().try_acquire_owned() else {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -37,7 +44,7 @@ pub async fn handle_ingest_features(
         let body_str = String::from_utf8_lossy(&body);
         let trimmed = body_str.trim();
         if trimmed.is_empty() {
-            return (0_u64, 0_u64);
+            return Ok::<(u64, u64), String>((0_u64, 0_u64));
         }
 
         let mut samples = Vec::new();
@@ -69,7 +76,7 @@ pub async fn handle_ingest_features(
             }
         }
 
-        let ingested = match state.engine.observe_executions_batch(&samples) {
+        let ingested = match engine.observe_executions_batch(&samples) {
             Ok(should_retrain) => {
                 if should_retrain {
                     state.retrain_notify.notify_one();
@@ -78,8 +85,7 @@ pub async fn handle_ingest_features(
             }
             Err(err) => {
                 tracing::warn!(error = %err, "failed to persist ingested feature batch");
-                errors += samples.len() as u64;
-                0
+                return Err(err.to_string());
             }
         };
 
@@ -87,17 +93,22 @@ pub async fn handle_ingest_features(
             .ingest_features_total
             .fetch_add(ingested, Ordering::Relaxed);
 
-        (ingested, errors)
+        Ok((ingested, errors))
     })
     .await;
 
     match join_res {
-        Ok((ingested, errors)) => (
+        Ok(Ok((ingested, errors))) => (
             StatusCode::OK,
             Json(serde_json::json!({
                 "ingested": ingested,
                 "errors": errors,
             })),
+        )
+            .into_response(),
+        Ok(Err(err)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": err })),
         )
             .into_response(),
         Err(err) => (
@@ -120,6 +131,13 @@ pub async fn handle_ingest_audit(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> impl IntoResponse {
+    let Some(engine) = state.engine.local_engine().cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "ingestion is disabled in sidecar mode" })),
+        )
+            .into_response();
+    };
     let Ok(_permit) = state.ingest_semaphore.clone().try_acquire_owned() else {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -168,7 +186,7 @@ pub async fn handle_ingest_audit(
             }
         }
 
-        let correlated = match state.engine.observe_executions_batch(&correlated_samples) {
+        let correlated = match engine.observe_executions_batch(&correlated_samples) {
             Ok(should_retrain) => {
                 if should_retrain {
                     state.retrain_notify.notify_one();
@@ -219,6 +237,13 @@ pub async fn handle_ingest_profile(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> impl IntoResponse {
+    let Some(engine) = state.engine.local_engine().cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "ingestion is disabled in sidecar mode" })),
+        )
+            .into_response();
+    };
     let Ok(_permit) = state.ingest_semaphore.clone().try_acquire_owned() else {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -269,10 +294,7 @@ pub async fn handle_ingest_profile(
                     state: "EOF".to_string(),
                     timestamp_s,
                 };
-                if let Ok(true) = state
-                    .engine
-                    .observe_executions_batch(std::slice::from_ref(&sample))
-                {
+                if let Ok(true) = engine.observe_executions_batch(std::slice::from_ref(&sample)) {
                     state.retrain_notify.notify_one();
                 }
             } else if !summary.tables.is_empty() && summary.peak_mem_bytes > 0 {
@@ -280,7 +302,7 @@ pub async fn handle_ingest_profile(
                 for (i, t) in summary.tables.iter().take(3).enumerate() {
                     tables_arr[2 - i] = t.clone();
                 }
-                state.engine.catalog().record_execution(
+                engine.catalog().record_execution(
                     &tables_arr,
                     summary.scan_bytes,
                     summary.scan_rows,
