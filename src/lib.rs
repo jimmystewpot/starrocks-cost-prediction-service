@@ -1,6 +1,7 @@
 pub mod api;
 pub mod config;
 pub mod features;
+pub mod http_client;
 pub mod ingest;
 pub mod model;
 pub mod runtime;
