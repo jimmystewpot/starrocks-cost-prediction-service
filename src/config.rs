@@ -365,9 +365,9 @@ impl AppConfig {
                 .ok_or_else(|| {
                     "sidecar mode requires SR_PREDICTOR_CENTRAL_URL to be configured".to_string()
                 })?;
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
+            if !url.starts_with("http://") {
                 return Err(format!(
-                    "invalid SR_PREDICTOR_CENTRAL_URL '{url}': must start with http:// or https://"
+                    "invalid SR_PREDICTOR_CENTRAL_URL '{url}': must start with http:// (use service-mesh mTLS for transport encryption)"
                 ));
             }
         }
@@ -621,6 +621,9 @@ mod tests {
         assert!(cfg.validate().is_err());
 
         cfg.central_url = Some("ftp://bad:8080".to_string());
+        assert!(cfg.validate().is_err());
+
+        cfg.central_url = Some("https://central:8443".to_string());
         assert!(cfg.validate().is_err());
 
         cfg.central_url = Some("http://central:8080".to_string());

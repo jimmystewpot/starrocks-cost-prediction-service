@@ -49,11 +49,17 @@ pub async fn run_retrain_iteration(state: &Arc<AppState>) -> Result<RetrainRepor
             holdout_metrics: Default::default(),
         });
     };
-    let report = tokio::task::spawn_blocking(move || engine.retrain_and_promote())
-        .await
-        .map_err(|err| StorageError::Io(std::io::Error::other(err)))??;
+    let state_for_refresh = state.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let report = engine.retrain_and_promote()?;
+        if report.promoted {
+            let _ = state_for_refresh.refresh_published_snapshot();
+        }
+        Ok::<_, StorageError>(report)
+    })
+    .await
+    .map_err(|err| StorageError::Io(std::io::Error::other(err)))??;
     if report.promoted {
-        let _ = state.refresh_published_snapshot();
         tracing::info!(
             model_version = report.model_version,
             training_samples = report.training_samples,
@@ -146,8 +152,10 @@ pub fn spawn_background_tasks(
                         .published_snapshot
                         .as_ref()
                         .map(|slot| {
-                            slot.load().ingested_samples
-                                != pub_state.engine.status().ingested_samples
+                            let cur = slot.load();
+                            let status = pub_state.engine.status();
+                            cur.ingested_samples != status.ingested_samples
+                                || cur.model_version != status.model_version
                         })
                         .unwrap_or(false);
                     if needs_refresh {

@@ -88,7 +88,7 @@ pub async fn forward_once(
     }
 
     let line_count = batch.line_count;
-    let payload_len = batch.payload.len();
+    let has_more = batch.has_more;
     match client.post_features(batch.payload.clone()).await {
         Ok(ForwardResponse::Accepted) => {
             let log_path = cfg.log_path.clone();
@@ -104,10 +104,9 @@ pub async fn forward_once(
                     counters
                         .lines_total
                         .fetch_add(line_count as u64, Ordering::Relaxed);
-                    let full_batch = line_count >= max_lines || payload_len >= max_batch_bytes;
                     ForwardOutcome::Forwarded {
                         lines: line_count,
-                        full_batch,
+                        full_batch: has_more,
                     }
                 }
                 Ok(Err(err)) => {

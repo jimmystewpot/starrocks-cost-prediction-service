@@ -32,7 +32,7 @@ fn write_snapshot_cache_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()>
 
 pub async fn sync_snapshot_once(
     client: &CentralHttpClient,
-    engine: &SnapshotInferenceEngine,
+    engine: &Arc<SnapshotInferenceEngine>,
     cache_path: Option<&Path>,
     counters: &SyncCounters,
 ) -> bool {
@@ -41,8 +41,13 @@ pub async fn sync_snapshot_once(
         Ok(SnapshotFetchResponse::NotModified) => false,
         Ok(SnapshotFetchResponse::Updated { bytes, etag }) => {
             let cache_path_owned = cache_path.map(Path::to_path_buf);
-            let decode_res = tokio::task::spawn_blocking(move || {
+            let swap_engine = engine.clone();
+            let swap_res = tokio::task::spawn_blocking(move || {
                 let snapshot: ModelSnapshot = rmp_serde::from_slice(&bytes)?;
+                let version = snapshot.model_version;
+                // Build ReadOnlySnapshot and drop the previous Arc<ReadOnlySnapshot> on the
+                // blocking pool so Tokio async /predict_csv workers are never stalled.
+                swap_engine.swap_snapshot(snapshot, etag);
                 if let Some(ref path) = cache_path_owned
                     && let Err(err) = write_snapshot_cache_atomic(path, &bytes)
                 {
@@ -52,14 +57,12 @@ pub async fn sync_snapshot_once(
                         "failed to write local snapshot cache"
                     );
                 }
-                Ok::<ModelSnapshot, rmp_serde::decode::Error>(snapshot)
+                Ok::<u64, rmp_serde::decode::Error>(version)
             })
             .await;
 
-            match decode_res {
-                Ok(Ok(snapshot)) => {
-                    let version = snapshot.model_version;
-                    engine.swap_snapshot(snapshot, etag);
+            match swap_res {
+                Ok(Ok(version)) => {
                     counters.sync_total.fetch_add(1, Ordering::Relaxed);
                     let now_secs = SystemTime::now()
                         .duration_since(UNIX_EPOCH)

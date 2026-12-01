@@ -98,6 +98,7 @@ pub struct AppState {
     pub engine: EngineHandle,
     pub published_snapshot: Option<ArcSwap<PublishedSnapshot>>,
     pub snapshot_revision: AtomicU64,
+    snapshot_publish_lock: std::sync::Mutex<()>,
     pub inflight: Arc<InFlightCache>,
     pub retrain_notify: Arc<Notify>,
     pub ingest_semaphore: Arc<Semaphore>,
@@ -158,6 +159,7 @@ impl AppState {
             engine,
             published_snapshot,
             snapshot_revision: AtomicU64::new(0),
+            snapshot_publish_lock: std::sync::Mutex::new(()),
             inflight,
             retrain_notify: Arc::new(Notify::new()),
             ingest_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_INGEST_REQUESTS)),
@@ -188,6 +190,10 @@ impl AppState {
         else {
             return Ok(false);
         };
+        let _guard = self
+            .snapshot_publish_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let rev = self.snapshot_revision.fetch_add(1, Ordering::SeqCst) + 1;
         let next = local.build_published_snapshot(rev)?;
         published_slot.store(Arc::new(next));
@@ -737,5 +743,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(storage_err_res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn test_sidecar_predict_does_not_populate_unused_inflight_cache() {
+        use crate::config::ServiceMode;
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let cfg = AppConfig {
+            mode: ServiceMode::Sidecar,
+            central_url: Some("http://127.0.0.1:8080".to_string()),
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::new(cfg).unwrap());
+        let app = build_router(state.clone());
+
+        let csv = "tables_0,tables_1,tables_2,env_0,env_1,env_2,var_0,operators_0,operators_1,operators_2,operators_3,operators_4,operators_5,operators_6,operators_7,operators_8,operators_9,operators_10\n0,0,1001,3,16,24,8,39,1,15,100,18,16,0,12,3,2,2";
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/predict_csv")
+                    .body(Body::from(csv))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            state.inflight.len(),
+            0,
+            "sidecar mode must not allocate/lock unused InFlightCache entries on hot path"
+        );
     }
 }

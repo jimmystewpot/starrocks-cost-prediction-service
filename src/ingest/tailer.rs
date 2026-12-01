@@ -92,6 +92,7 @@ pub struct TailBatch {
 pub struct RawTailBatch {
     pub payload: String,
     pub line_count: usize,
+    pub has_more: bool,
     pub inode: u64,
     pub new_offset: u64,
 }
@@ -283,6 +284,7 @@ impl FileTailer {
         let batch_byte_limit = max_batch_bytes.max(64);
         let byte_limit = max_line_bytes.max(64);
         let mut line_count = 0usize;
+        let mut deferred_for_bytes = false;
 
         while line_count < line_limit {
             line_buf.clear();
@@ -327,6 +329,7 @@ impl FileTailer {
             let line_str = String::from_utf8_lossy(&line_buf);
             if line_count > 0 && payload.len() + line_str.len() > batch_byte_limit {
                 // Defer this line to the next batch without advancing offset past it.
+                deferred_for_bytes = true;
                 break;
             }
 
@@ -341,9 +344,11 @@ impl FileTailer {
             return Ok(None);
         }
 
+        let has_more = (deferred_for_bytes || line_count >= line_limit) && offset < file_len;
         Ok(Some(RawTailBatch {
             payload,
             line_count,
+            has_more,
             inode: current_inode,
             new_offset: offset,
         }))
@@ -565,6 +570,7 @@ mod tests {
             .unwrap()
             .expect("first raw batch");
         assert_eq!(b1.line_count, 2);
+        assert!(b1.has_more);
         assert_eq!(b1.payload, format!("{l1}{l2}"));
         // Checkpoint not committed yet
         assert_eq!(
@@ -581,6 +587,7 @@ mod tests {
             .unwrap()
             .expect("second raw batch");
         assert_eq!(b2.line_count, 1);
+        assert!(!b2.has_more);
         assert_eq!(b2.payload, l3);
         FileTailer::commit_raw_batch(&log_path, &ckpt_store, &b2).unwrap();
 

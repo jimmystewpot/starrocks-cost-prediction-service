@@ -53,8 +53,10 @@ impl CentralHttpClient {
         timeout: Duration,
     ) -> Result<Self, HttpClientError> {
         let trimmed = base_url.trim().trim_end_matches('/').to_string();
-        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-            return Err(HttpClientError::InvalidUrl(trimmed));
+        if !trimmed.starts_with("http://") {
+            return Err(HttpClientError::InvalidUrl(format!(
+                "{trimmed} (only http:// is supported; use service-mesh mTLS for encryption)"
+            )));
         }
         // Validate base URL parses as a valid URI.
         let _uri: Uri = format!("{trimmed}/health_check")
