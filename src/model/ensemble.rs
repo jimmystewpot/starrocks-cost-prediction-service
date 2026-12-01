@@ -131,6 +131,7 @@ impl ReadOnlySnapshot {
 pub struct SnapshotInferenceEngine {
     config: AppConfig,
     active: ArcSwap<ReadOnlySnapshot>,
+    retired: std::sync::Mutex<Vec<Arc<ReadOnlySnapshot>>>,
     circuit_breaker_tripped: AtomicBool,
 }
 
@@ -140,6 +141,7 @@ impl SnapshotInferenceEngine {
         Arc::new(Self {
             config,
             active: ArcSwap::from_pointee(empty),
+            retired: std::sync::Mutex::new(Vec::new()),
             circuit_breaker_tripped: AtomicBool::new(false),
         })
     }
@@ -196,7 +198,32 @@ impl SnapshotInferenceEngine {
     pub fn swap_snapshot(&self, snapshot: ModelSnapshot, etag: Option<String>) {
         let bundle =
             ReadOnlySnapshot::from_model_snapshot(snapshot, self.config.max_sketch_entries, etag);
-        self.active.store(Arc::new(bundle));
+        let old = self.active.swap(Arc::new(bundle));
+
+        // Wait briefly on this background thread for fast (<25us) in-flight readers to release
+        // `old` so it is usually reclaimed immediately without holding two snapshots in RAM.
+        for _ in 0..4 {
+            if Arc::strong_count(&old) == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(500));
+        }
+
+        let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        retired.retain(|snap| Arc::strong_count(snap) > 1);
+        if Arc::strong_count(&old) > 1 {
+            retired.push(old);
+        }
+    }
+
+    pub fn reclaim_retired_snapshots(&self) -> usize {
+        let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        retired.retain(|snap| Arc::strong_count(snap) > 1);
+        retired.len()
+    }
+
+    pub fn retired_snapshot_count(&self) -> usize {
+        self.retired.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn current_etag(&self) -> Option<String> {
@@ -1158,5 +1185,36 @@ mod tests {
         let fallback = SnapshotInferenceEngine::new_with_cache(cfg, Some(&corrupt_cache));
         assert_eq!(fallback.status().model_version, 0);
         assert!(!fallback.status().gbdt_trained);
+    }
+
+    #[test]
+    fn test_retired_snapshot_is_not_dropped_by_in_flight_reader() {
+        let cfg = AppConfig::default();
+        let engine = SnapshotInferenceEngine::new(cfg);
+
+        // Simulate an in-flight prediction holding an ArcSwap guard on the old snapshot.
+        let in_flight_guard = engine.active.load();
+        assert_eq!(engine.retired_snapshot_count(), 0);
+
+        let snap = ModelSnapshot {
+            model_version: 2,
+            gbdt: None,
+            sketch_entries: Vec::new(),
+            rls_state: OnlineRlsCalibrator::new().to_state(),
+            table_profiles: Vec::new(),
+            ingested_samples: 10,
+            live_q_error_ewma: 0.1,
+        };
+        engine.swap_snapshot(snap, Some("\"v2\"".to_string()));
+
+        // While the reader guard is alive, the retired snapshot must be retained by the engine
+        // so dropping the reader guard never runs Drop on the HTTP worker thread.
+        assert_eq!(engine.retired_snapshot_count(), 1);
+        drop(in_flight_guard);
+        assert_eq!(engine.retired_snapshot_count(), 1);
+
+        // Background reclamation drops it once strong_count == 1.
+        assert_eq!(engine.reclaim_retired_snapshots(), 0);
+        assert_eq!(engine.retired_snapshot_count(), 0);
     }
 }

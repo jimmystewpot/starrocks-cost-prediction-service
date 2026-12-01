@@ -38,7 +38,16 @@ pub async fn sync_snapshot_once(
 ) -> bool {
     let current_etag = engine.current_etag();
     match client.get_snapshot(current_etag.as_deref()).await {
-        Ok(SnapshotFetchResponse::NotModified) => false,
+        Ok(SnapshotFetchResponse::NotModified) => {
+            if engine.retired_snapshot_count() > 0 {
+                let reclaim_engine = engine.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    reclaim_engine.reclaim_retired_snapshots();
+                })
+                .await;
+            }
+            false
+        }
         Ok(SnapshotFetchResponse::Updated { bytes, etag }) => {
             let cache_path_owned = cache_path.map(Path::to_path_buf);
             let swap_engine = engine.clone();

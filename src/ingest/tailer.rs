@@ -267,15 +267,39 @@ impl FileTailer {
             }
             _ => 0,
         };
-        let mut offset = start_offset;
 
-        if file_len == offset {
-            if saved != Some((current_inode, offset)) {
-                store.set_checkpoint(&path_key, current_inode, offset)?;
+        if file_len == start_offset {
+            if saved != Some((current_inode, start_offset)) {
+                store.set_checkpoint(&path_key, current_inode, start_offset)?;
             }
             return Ok(None);
         }
 
+        Self::read_raw_lines_from_open_file(
+            &mut file,
+            current_inode,
+            start_offset,
+            &path_key,
+            max_lines,
+            max_batch_bytes,
+            max_line_bytes,
+        )
+    }
+
+    pub fn read_raw_lines_from_open_file(
+        file: &mut File,
+        current_inode: u64,
+        start_offset: u64,
+        path_key: &str,
+        max_lines: usize,
+        max_batch_bytes: usize,
+        max_line_bytes: usize,
+    ) -> Result<Option<RawTailBatch>, std::io::Error> {
+        let file_len = file.metadata()?.len();
+        if file_len <= start_offset {
+            return Ok(None);
+        }
+        let mut offset = start_offset;
         file.seek(SeekFrom::Start(offset))?;
         let mut reader = BufReader::new(file);
         let mut line_buf = Vec::new();
@@ -365,13 +389,13 @@ impl FileTailer {
 }
 
 #[cfg(unix)]
-fn file_inode(meta: &std::fs::Metadata) -> u64 {
+pub(crate) fn file_inode(meta: &std::fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
     meta.ino()
 }
 
 #[cfg(not(unix))]
-fn file_inode(_meta: &std::fs::Metadata) -> u64 {
+pub(crate) fn file_inode(_meta: &std::fs::Metadata) -> u64 {
     0
 }
 
