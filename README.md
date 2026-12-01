@@ -15,6 +15,14 @@ A high-performance, self-learning machine learning daemon written in Rust for St
   - [Query Queue V2 MBE Slot Allocation](#query-queue-v2-mbe-slot-allocation)
   - [Resource Group Workload Management](#resource-group-workload-management)
 - [StarRocks `fe.conf` Configuration](#starrocks-feconf-configuration)
+  - [Why Per-FE Localhost Sidecars Matter (FE `HttpClient` 2-Connection Cap)](#why-per-fe-localhost-sidecars-matter-fe-httpclient-2-connection-cap)
+  - [Why `fe.features.log` Forwarding Is Preferred Over `/v1/ingest/audit`](#why-fefeatureslog-forwarding-is-preferred-over-v1ingestaudit)
+  - [`memCostBytes` Cluster-Total Semantics (Query Queue V2 `MBE` & Resource Groups)](#memcostbytes-cluster-total-semantics-query-queue-v2-mbe--resource-groups)
+- [Multi-FE Kubernetes Deployment Architecture](#multi-fe-kubernetes-deployment-architecture)
+  - [Role-Based Single Binary (`standalone` | `sidecar` | `central`)](#role-based-single-binary-standalone--sidecar--central)
+  - [Endpoint Isolation, Service Mesh mTLS & Optional Bearer Auth](#endpoint-isolation-service-mesh-mtls--optional-bearer-auth)
+  - [Cold-Start Shadow-Mode Pre-Warming Runbook](#cold-start-shadow-mode-pre-warming-runbook)
+  - [Kubernetes Manifests](#kubernetes-manifests)
 - [Architecture & 3-Tier ML Ensemble](#architecture--3-tier-ml-ensemble)
   - [ASCII Architecture Overview](#ascii-architecture-overview)
   - [Tier 1: Structural Plan-Signature Sketch](#tier-1-structural-plan-signature-sketch)
@@ -32,6 +40,7 @@ A high-performance, self-learning machine learning daemon written in Rust for St
   - [`POST /v1/ingest/audit`](#post-v1ingestaudit)
   - [`POST /v1/ingest/profile`](#post-v1ingestprofile)
   - [`GET /v1/models/status`](#get-v1modelsstatus)
+  - [`GET /v1/models/snapshot`](#get-v1modelssnapshot)
   - [`POST /v1/admin/retrain`](#post-v1adminretrain)
   - [`POST /v1/admin/circuit-breaker`](#post-v1admincircuit-breaker)
   - [`GET /metrics`](#get-metrics)
@@ -91,7 +100,8 @@ To enable the cost prediction integration, add the following properties to each 
 enable_query_cost_prediction = true
 
 # HTTP endpoint address of the StarRocks Cost Prediction Service
-query_cost_prediction_service_address = "http://10.0.1.50:8080"
+# In multi-FE Kubernetes deployments, point each FE at its localhost sidecar:
+query_cost_prediction_service_address = "http://127.0.0.1:8080"
 
 # Enable asynchronous plan feature telemetry logging (writes to fe.features.log)
 enable_plan_feature_collection = true
@@ -105,9 +115,117 @@ query_cost_predictor_healthchk_interval = 30
 1. **Background Health Check (`GET /health_check`):**
    A dedicated daemon thread in `CostPredictor.java` polls `/health_check` every 30 seconds. If the endpoint responds with HTTP `200 OK`, `ServiceBasedCostPredictor.isAvailable()` evaluates to `true`.
 2. **Compilation Hot-Path Prediction (`POST /predict_csv`):**
-   In `StmtExecutor.java`, immediately before query deployment, the coordinator executes `predictor.tryPredictMemoryBytes(execPlan)`. It serializes the plan features to CSV and POSTs to `/predict_csv`.
+   In `StmtExecutor.java`, immediately before query deployment, the coordinator executes `predictor.tryPredictMemoryBytes(execPlan)`. It serializes the plan features to CSV and POSTs to `/predict_csv`. StarRocks FE does **not** send authentication headers on `/predict_csv` or `/health_check`.
 3. **Offline Ingestion (`fe.features.log`):**
-   Upon query completion, `AuditLogBuilder.java` appends the full plan feature vector and runtime execution metrics (`memCostBytes`, `cpuCostNs`, `scanBytes`, `returnRows`, `spilledBytes`) to `log/fe.features.log`. The cost prediction service continuously ingests this file to retrain models.
+   Upon query completion, `AuditLogBuilder.java` appends the full plan feature vector and runtime execution metrics (`memCostBytes`, `cpuCostNs`, `scanBytes`, `returnRows`, `spilledBytes`) to `log/fe.features.log`.
+
+### Why Per-FE Localhost Sidecars Matter (FE `HttpClient` 2-Connection Cap)
+
+In StarRocks FE (`CostPredictor.java`), the HTTP client is initialized with `HttpClients.createDefault()`, which uses `PoolingHttpClientConnectionManager` with **`defaultMaxPerRoute = 2`** and **no socket read timeout** (`SO_TIMEOUT = 0`):
+
+* All compile-time prediction requests from a StarRocks FE node share at most **2 concurrent HTTP connections**.
+* At `5 ms` cross-AZ/service-mesh RTT, a single FE node is capped at `2 / 0.005 = 400 queries/sec` before compile threads queue up.
+* Running a read-only inference sidecar on `127.0.0.1` (bypassing the service mesh on loopback) keeps latency at `~25 µs` (`p99 < 250 µs`), sustaining `> 10,000 queries/sec` per FE on those same 2 persistent connections.
+
+### Why `fe.features.log` Forwarding Is Preferred Over `/v1/ingest/audit`
+
+`POST /v1/ingest/audit` relies on correlating `predictMemBytes` back to an in-memory `InFlightCache` using the 10-bit plan-hash watermark. In multi-FE production clusters, forwarding `fe.features.log` from each FE sidecar to Central's `POST /v1/ingest/features` is strongly preferred because:
+
+1. **Exact plan-to-actual pairing:** Every `fe.features.log` line contains both the exact plan feature vector and the actual runtime execution metrics (`memCostBytes`, `spilledBytes`, `scanBytes`, `cpuCostNs`, `state`) in one self-contained record.
+2. **Zero watermark collisions:** High concurrency or identical memory predictions across queries cannot mis-correlate a 10-bit watermark.
+3. **Works cleanly across multiple FEs & during shadow pre-warming:** No shared in-flight prediction cache is needed across pods, and `fe.features.log` is written even while `enable_query_cost_prediction = false`.
+
+### `memCostBytes` Cluster-Total Semantics (Query Queue V2 `MBE` & Resource Groups)
+
+StarRocks `AuditLogBuilder` reports `memCostBytes` as the **cluster-total sum of peak memory across all Backend (BE) nodes** participating in the query — **not** per-BE peak memory. Because this service trains directly on `memCostBytes + spilledBytes`, its P90 prediction (`predicted_mem_bytes_p90` / `/predict_csv`) is also in **cluster-total bytes**.
+
+Keep this unit in mind when configuring StarRocks workload management:
+
+* **Query Queue V2 `MBE` (`query_queue_slots_estimator_strategy = "MBE"`):** Size `memBytesPerSlot` against total cluster query memory capacity (or `num_be_nodes × per_be_slot_bytes`) rather than a single BE's memory budget, so `ceil(predictedMemBytes / memBytesPerSlot)` reserves the intended fraction of cluster slots.
+* **Resource Group `plan_mem_cost_range` / `max_memory_cost`:** Express thresholds in cluster-total bytes (e.g., if a 10-BE cluster allows 20 GiB per BE for medium queries, the cluster-total threshold is `200 GiB`, not `20 GiB`).
+
+---
+
+## Multi-FE Kubernetes Deployment Architecture
+
+Running independent standalone instances per FE causes each FE to observe only a fraction of cluster queries, diverge in model weights, and waste FE pod CPU/RAM on GBDT training. Instead, deploy the **same single Rust binary** in two coordinated roles:
+
+```text
+  FE-0 Pod                      FE-1 Pod                      FE-2 Pod
+ ┌────────────────────┐        ┌────────────────────┐        ┌────────────────────┐
+ │ FE-0 ──► Sidecar-0 │        │ FE-1 ──► Sidecar-1 │        │ FE-2 ──► Sidecar-2 │
+ │ 127.0.0.1:8080     │        │ 127.0.0.1:8080     │        │ 127.0.0.1:8080     │
+ │ (read-only ArcSwap)│        │ (read-only ArcSwap)│        │ (read-only ArcSwap)│
+ └─┬────────────────▲─┘        └─┬────────────────▲─┘        └─┬────────────────▲─┘
+   │ POST           │ GET        │ POST           │ GET        │ POST           │ GET
+   │ /v1/ingest/    │ /v1/models/│ /v1/ingest/    │ /v1/models/│ /v1/ingest/    │ /v1/models/
+   │ features       │ snapshot   │ features       │ snapshot   │ features       │ snapshot
+   ▼                │ (ETag)     ▼                │ (ETag)     ▼                │ (ETag)
+ ┌──────────────────┴─────────────────────────────┴─────────────────────────────┴──┐
+ │               SINGLE CENTRAL RECEIVER / TRAINER (Deployment + PVC)              │
+ │  • Merges fe.features.log from ALL FEs into ONE SQLite WAL + ONE Engine         │
+ │  • Updates ONE canonical TableCatalog + Tier 1 Sketch + Tier 3 RLS              │
+ │  • Trains ONE Tier 2 GBDT + holdout Q-Error gate (Rayon)                        │
+ │  • Publishes versioned immutable ModelSnapshot (all 3 tiers + TableCatalog)     │
+ └─────────────────────────────────────────────────────────────────────────────────┘
+```
+
+### Role-Based Single Binary (`standalone` | `sidecar` | `central`)
+
+Select the role via `SR_PREDICTOR_MODE`:
+
+| Mode | SQLite / PVC | Serves `/predict_csv` | Ingests Telemetry | Trains GBDT | Snapshot Sync |
+|---|---|---|---|---|---|
+| `standalone` *(default)* | Local SQLite | Yes | Yes (HTTP + optional local tailer) | Yes | Serves `GET /v1/models/snapshot` |
+| `sidecar` | **None** (emptyDir cache + checkpoint only) | Yes (`127.0.0.1`) | Tails local `fe.features.log` → forwards to Central | **No** (read-only `ArcSwap`) | Polls Central `GET /v1/models/snapshot` (ETag) |
+| `central` | SQLite WAL on PVC | Disabled (`404`) | Yes (`POST /v1/ingest/*`) | Yes | Serves `GET /v1/models/snapshot` (ETag) |
+
+* **Zero multi-FE drift:** Sidecars never mutate local models. Every sidecar atomically swaps the full immutable `ModelSnapshot` (Tier 1 Sketch + Tier 2 GBDT + Tier 3 RLS + `TableCatalog`) via a single `ArcSwap::store`, converging to byte-identical predictions within one poll interval (`SR_PREDICTOR_SNAPSHOT_POLL_INTERVAL_SECS`, default 15s).
+* **Resilient forwarding:** Sidecars read bounded raw-line batches from `fe.features.log`, handle `429 Retry-After` and `5xx` with exponential backoff (1s–60s), and commit their atomic JSON checkpoint (`SR_PREDICTOR_CHECKPOINT_PATH`) **only after Central returns `200 OK`**. Central returns `503 Service Unavailable` if SQLite persistence fails so batches are never dropped on transient storage errors.
+* **Graceful degradation:** If Central restarts or is unreachable, sidecars continue serving predictions from their last known snapshot (and hydrate from `SR_PREDICTOR_SNAPSHOT_CACHE_PATH` on container restart).
+
+### Endpoint Isolation, Service Mesh mTLS & Optional Bearer Auth
+
+* **Selectable ports (env-var-only config):** Listen addresses and ports are configured exclusively via environment variables (`SR_PREDICTOR_BIND_ADDR` and `SR_PREDICTOR_ADMIN_BIND_ADDR`; there are no CLI flags).
+* **Dual-listener isolation:** When `SR_PREDICTOR_ADMIN_BIND_ADDR` is set (e.g. `0.0.0.0:9090`), `/metrics`, `/v1/models/status`, and `/v1/admin/*` move to the admin listener while `GET /health_check` is served on **both** listeners. This lets sidecars bind `/predict_csv` strictly to `127.0.0.1:8080` (unreachable from outside the pod and bypassing the service mesh proxy) while kubelet `httpGet` probes and Prometheus reach `:9090` on the Pod IP.
+* **Service mesh + optional Bearer token:** In Kubernetes clusters with a service mesh (Istio, Linkerd, Cilium), mTLS + `AuthorizationPolicy` is the recommended way to authorize sidecar ↔ central traffic. For non-mesh clusters or defense-in-depth, set `SR_PREDICTOR_AUTH_TOKEN` (from a Kubernetes `Secret` via `secretKeyRef`) on both Central and sidecars: `/v1/ingest/*`, `/v1/models/snapshot`, and `/v1/admin/*` then require `Authorization: Bearer <token>`, while `/predict_csv`, `/v1/predict`, `/health_check`, `/metrics`, and `/v1/models/status` remain open for StarRocks FE, kubelet probes, and Prometheus.
+
+### Cold-Start Shadow-Mode Pre-Warming Runbook
+
+On a brand-new cluster with zero telemetry, Tier 3 RLS starts at `w_mem = 1.0 * cbo_mem`, which can pass through StarRocks CBO's inflated multi-hundred-GB / TB estimates on day 1. Always pre-warm in shadow mode before enabling live predictions:
+
+1. **Deploy Central and FE sidecars** using the manifests in `deploy/kubernetes/`.
+2. **Enable telemetry collection only** in `fe.conf` (keep live prediction off):
+   ```ini
+   enable_plan_feature_collection = true
+   enable_query_cost_prediction = false
+   query_cost_prediction_service_address = "http://127.0.0.1:8080"
+   ```
+3. **Collect or backfill representative workload telemetry:** Either let production traffic run until Central accumulates sufficient samples, or backfill historical `fe.features.log` files directly into Central:
+   ```bash
+   curl -X POST http://<central-host>:8080/v1/ingest/features \
+     -H "Content-Type: text/plain" \
+     --data-binary @fe.features.log
+   ```
+4. **Trigger (or wait for) retraining and verify holdout Q-Error** on Central's admin port:
+   ```bash
+   curl -X POST http://<central-host>:9090/v1/admin/retrain
+   curl http://<central-host>:9090/v1/models/status
+   ```
+   Confirm `gbdt_trained: true`, `model_version >= 1`, and acceptable `holdout_metrics.q_error_p50` / `q_error_p90`.
+5. **Confirm sidecars have synced** the trained snapshot (`model_version >= 1` on each FE pod's `:9090/v1/models/status`).
+6. **Enable live cost prediction in StarRocks FE:**
+   ```sql
+   ADMIN SET FRONTEND CONFIG ("enable_query_cost_prediction" = "true");
+   ```
+   *(And persist `enable_query_cost_prediction = true` in `fe.conf`.)* If you ever need an emergency kill switch without restarting FEs, trip the circuit breaker (`POST :9090/v1/admin/circuit-breaker` with `{"tripped": true}`) so `/health_check` returns `503` and StarRocks FE cleanly bypasses ML prediction on its next health check.
+
+### Kubernetes Manifests
+
+Ready-to-adapt manifests are included under [`deploy/kubernetes/`](deploy/kubernetes/):
+
+* [`deploy/kubernetes/central-deployment.yaml`](deploy/kubernetes/central-deployment.yaml) — `PersistentVolumeClaim` (10Gi RWO), single-replica `Deployment` (`Recreate` strategy, dual listeners, probes, Prometheus annotations), and `ClusterIP` `Service`.
+* [`deploy/kubernetes/fe-sidecar-example.yaml`](deploy/kubernetes/fe-sidecar-example.yaml) — StarRocks FE `StatefulSet` example with the co-located `cost-predictor-sidecar` container, shared `emptyDir` FE log mount (`readOnly: true` in sidecar), `emptyDir` state volume for checkpoint & snapshot cache, loopback-only `:8080` inference, and `:9090` probes/metrics.
 
 ---
 
@@ -266,9 +384,9 @@ curl -i http://127.0.0.1:8080/health_check
 ```http
 HTTP/1.1 200 OK
 content-type: text/plain; charset=utf-8
-content-length: 2
+content-length: 3
 
-OK
+ok
 ```
 
 ---
@@ -310,10 +428,13 @@ curl -X POST http://127.0.0.1:8080/v1/predict \
 
 ### `POST /v1/ingest/features`
 
-Ingests line-delimited records from StarRocks `fe.features.log`.
+Ingests line-delimited records (or JSON `{"lines": [...]}`) from StarRocks `fe.features.log`. Disabled (`404`) in `sidecar` mode. Protected by `SR_PREDICTOR_AUTH_TOKEN` when configured.
 
-* **Content-Type:** `text/plain`
-* **Response:** `application/json` (`202 Accepted`)
+* **Content-Type:** `text/plain` or `application/json`
+* **Status Codes:**
+  * `200 OK`: Batch persisted (`{"ingested": N, "errors": M}`; individual malformed lines increment `errors` without failing the batch).
+  * `429 Too Many Requests`: Ingestion concurrency semaphore saturated (`Retry-After: 1`).
+  * `503 Service Unavailable`: SQLite persistence failed (sidecars retry without advancing their log checkpoint).
 
 #### Example Request
 
@@ -327,7 +448,8 @@ curl -X POST http://127.0.0.1:8080/v1/ingest/features \
 
 ```json
 {
-  "accepted": 1
+  "ingested": 1,
+  "errors": 0
 }
 ```
 
@@ -417,36 +539,56 @@ curl http://127.0.0.1:8080/v1/models/status
   "sketch_entries": 1420,
   "known_tables": 38,
   "ingested_samples": 45120,
-  "live_q_error_ewma": 1.14,
+  "stratum_counts": [10000, 10000, 10000, 9500, 5620],
+  "live_q_error_ewma": 0.14,
   "circuit_breaker_tripped": false,
   "holdout_metrics": {
-    "mem_p90_pinball_loss": 0.082,
-    "mem_p50_huber_loss": 0.041,
-    "q_error_median": 1.12,
-    "q_error_p90": 1.65
+    "pinball_p90": 0.082,
+    "q_error_p50": 1.12,
+    "q_error_p90": 1.65,
+    "validation_samples": 9024
   }
 }
 ```
 
 ---
 
+### `GET /v1/models/snapshot`
+
+Serves the latest serialized `ModelSnapshot` (Tier 1 Sketch + Tier 2 GBDT + Tier 3 RLS + `TableCatalog`) in MessagePack format for sidecar synchronization. Enabled in `central` and `standalone` modes (`404` in `sidecar` mode). Protected by `SR_PREDICTOR_AUTH_TOKEN` when configured.
+
+* **Request Headers:** Optional `If-None-Match: "<etag>"` (supports comma-separated ETag lists per RFC 9110).
+* **Status Codes:**
+  * `200 OK`: `Content-Type: application/x-msgpack`, `ETag: "v<ver>-r<rev>-<xxh3>"`, `X-Model-Version: <ver>`, `Cache-Control: no-store`.
+  * `304 Not Modified`: Empty body when `If-None-Match` matches the current snapshot ETag.
+
+---
+
 ### `POST /v1/admin/retrain`
 
-Manually triggers an immediate background training run over stored SQLite WAL samples.
+Manually triggers a synchronous GBDT retraining and holdout Q-Error promotion check over stored SQLite WAL samples, immediately refreshing the published snapshot if promoted. Disabled (`404`) in `sidecar` mode. Protected by `SR_PREDICTOR_AUTH_TOKEN` when configured.
 
 * **Response:** `application/json`
 
 #### Example Request
 
 ```bash
-curl -X POST http://127.0.0.1:8080/v1/admin/retrain
+curl -X POST http://127.0.0.1:9090/v1/admin/retrain
 ```
 
 #### Example Response
 
 ```json
 {
-  "status": "retrain_dispatched"
+  "promoted": true,
+  "model_version": 5,
+  "training_samples": 45120,
+  "holdout_metrics": {
+    "pinball_p90": 0.078,
+    "q_error_p50": 1.10,
+    "q_error_p90": 1.58,
+    "validation_samples": 9024
+  }
 }
 ```
 
@@ -492,36 +634,53 @@ curl http://127.0.0.1:8080/metrics
 #### Example Output
 
 ```text
-# HELP predict_requests_total Total number of prediction requests processed
-# TYPE predict_requests_total counter
-predict_requests_total{endpoint="/predict_csv",status="200"} 12450
-# HELP predict_latency_microseconds Latency histogram of inference requests
-# TYPE predict_latency_microseconds histogram
-predict_latency_microseconds_bucket{le="25"} 11200
-predict_latency_microseconds_bucket{le="50"} 12350
-predict_latency_microseconds_bucket{le="100"} 12440
-predict_latency_microseconds_bucket{le="+Inf"} 12450
-predict_latency_microseconds_sum 249000
-predict_latency_microseconds_count 12450
-# HELP model_sketch_entries_total Active plan sketch entries in memory
-# TYPE model_sketch_entries_total gauge
-model_sketch_entries_total 1420
-# HELP model_q_error_ewma Live EWMA Q-Error across all predictions
-# TYPE model_q_error_ewma gauge
-model_q_error_ewma 1.14
+# HELP starrocks_cost_predictor_predict_csv_requests_total Total POST /predict_csv requests
+# TYPE starrocks_cost_predictor_predict_csv_requests_total counter
+starrocks_cost_predictor_predict_csv_requests_total 12450
+# HELP starrocks_cost_predictor_model_version Active GBDT ensemble model version
+# TYPE starrocks_cost_predictor_model_version gauge
+starrocks_cost_predictor_model_version 4
+# HELP starrocks_cost_predictor_predict_latency_ns Prediction latency histogram in nanoseconds
+# TYPE starrocks_cost_predictor_predict_latency_ns histogram
+starrocks_cost_predictor_predict_latency_ns_bucket{le="25000"} 11200
+starrocks_cost_predictor_predict_latency_ns_bucket{le="100000"} 12440
+starrocks_cost_predictor_predict_latency_ns_bucket{le="+Inf"} 12450
+starrocks_cost_predictor_predict_latency_ns_sum 249000000
+starrocks_cost_predictor_predict_latency_ns_count 12450
+# HELP starrocks_cost_predictor_forward_batches_total Total feature log batches forwarded to central
+# TYPE starrocks_cost_predictor_forward_batches_total counter
+starrocks_cost_predictor_forward_batches_total 42
+# HELP starrocks_cost_predictor_snapshot_sync_total Total model snapshots synced from central
+# TYPE starrocks_cost_predictor_snapshot_sync_total counter
+starrocks_cost_predictor_snapshot_sync_total 4
+# HELP starrocks_cost_predictor_snapshot_served_total Total model snapshot payloads served to sidecars
+# TYPE starrocks_cost_predictor_snapshot_served_total counter
+starrocks_cost_predictor_snapshot_served_total 12
 ```
 
 ---
 
 ## Configuration Reference
 
-The service is configured entirely via environment variables. Standard prefixes `SR_PREDICTOR_*` and `STARROCKS_COST_PREDICTOR_*` are supported interchangeably:
+The service is configured exclusively via environment variables (no CLI flags; all listen ports are selectable via `SR_PREDICTOR_BIND_ADDR` and `SR_PREDICTOR_ADMIN_BIND_ADDR`). Standard prefixes `SR_PREDICTOR_*` and `STARROCKS_COST_PREDICTOR_*` are supported interchangeably:
 
 | Variable | Default Value | Type | Description & Production Sizing |
 |---|---|---|---|
-| `SR_PREDICTOR_BIND_ADDR` | `0.0.0.0:8080` | String | TCP listen address and port for HTTP server. |
-| `SR_PREDICTOR_DB_PATH` | `data/cost_predictor.db` | Path | SQLite WAL embedded database file location. |
-| `SR_PREDICTOR_FEATURES_LOG_PATH` | *(None)* | Path | Optional path to `fe.features.log` for automatic background file tailing. |
+| `SR_PREDICTOR_MODE` | `standalone` | String | Operating role: `standalone`, `sidecar`, or `central`. |
+| `SR_PREDICTOR_BIND_ADDR` | `0.0.0.0:8080` | String | Primary TCP listen address and port (`127.0.0.1:8080` recommended in `sidecar` mode). |
+| `SR_PREDICTOR_ADMIN_BIND_ADDR` | *(None)* | String | Optional second TCP listen address and port (e.g. `0.0.0.0:9090`) for `/metrics`, `/v1/models/status`, `/v1/admin/*`, and `/health_check`. |
+| `SR_PREDICTOR_AUTH_TOKEN` | *(None)* | String | Optional Bearer token protecting `/v1/ingest/*`, `/v1/models/snapshot`, and `/v1/admin/*`. Sidecars send it automatically when set. |
+| `SR_PREDICTOR_CENTRAL_URL` | *(None)* | String | Required in `sidecar` mode. Base HTTP URL of Central (e.g. `http://starrocks-cost-predictor-central:8080`). |
+| `SR_PREDICTOR_DB_PATH` | `data/cost_predictor.db` | Path | SQLite WAL embedded database file location (`standalone` and `central` modes only). |
+| `SR_PREDICTOR_FEATURES_LOG_PATH` | *(None)* | Path | Optional path to `fe.features.log` (tailed into local SQLite in `standalone` or forwarded to Central in `sidecar` mode). |
+| `SR_PREDICTOR_CHECKPOINT_PATH` | *(Temp dir)* | Path | Atomic JSON checkpoint file for `fe.features.log` tailing in `sidecar` mode. |
+| `SR_PREDICTOR_SNAPSHOT_CACHE_PATH` | *(None)* | Path | Optional local file on `emptyDir` to cache the last synced `ModelSnapshot` across sidecar restarts. |
+| `SR_PREDICTOR_SNAPSHOT_POLL_INTERVAL_SECS` | `15` | Integer | Sidecar poll interval in seconds for `GET /v1/models/snapshot` ETag checks. |
+| `SR_PREDICTOR_SNAPSHOT_PUBLISH_INTERVAL_SECS` | `30` | Integer | Central interval in seconds to republish cached `ModelSnapshot` when online state updates between GBDT retrains. |
+| `SR_PREDICTOR_FORWARD_INTERVAL_MS` | `2000` | Integer | Sidecar poll interval in milliseconds for forwarding `fe.features.log` batches. |
+| `SR_PREDICTOR_FORWARD_BATCH_MAX_LINES` | `500` | Integer | Maximum raw log lines per forwarded `POST /v1/ingest/features` batch. |
+| `SR_PREDICTOR_FORWARD_BATCH_MAX_BYTES` | `1048576` (1 MiB) | Integer | Maximum payload bytes per forwarded batch (bounds sidecar buffer memory). |
+| `SR_PREDICTOR_HTTP_CLIENT_TIMEOUT_SECS` | `10` | Integer | Request timeout in seconds for sidecar → central HTTP calls. |
 | `SR_PREDICTOR_MIN_PREDICTED_MEM_BYTES` | `1048576` (1 MiB) | Integer | Absolute lower bound clamp for predicted peak memory bytes. |
 | `SR_PREDICTOR_FALLBACK_MEM_BYTES` | `67108864` (64 MiB) | Integer | Safe fallback value returned when malformed or unparseable inputs occur. |
 | `SR_PREDICTOR_MAX_CLUSTER_MEM_MULTIPLIER` | `2.0` | Float | Multiplier applied to hardware BE profile (`numBeNodes * exp(env_2 + 1)`) to establish upper memory clamp. |
