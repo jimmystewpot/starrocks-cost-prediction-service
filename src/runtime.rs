@@ -1,7 +1,10 @@
-use crate::api::{AppState, build_router};
-use crate::config::AppConfig;
+use crate::api::{AppState, build_router, build_split_routers};
+use crate::config::{AppConfig, ServiceMode};
+use crate::http_client::CentralHttpClient;
+use crate::ingest::forwarder::{ForwarderConfig, run_forwarder_loop};
 use crate::ingest::tailer::{FileTailer, MAX_LINES_PER_POLL};
 use crate::model::ensemble::RetrainReport;
+use crate::model::sync::run_snapshot_sync_loop;
 use crate::storage::sqlite::StorageError;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -100,54 +103,158 @@ pub async fn run_tailer_iteration(log_path: &Path, state: &Arc<AppState>) -> std
 
 pub fn spawn_background_tasks(
     state: Arc<AppState>,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let mut handles = Vec::new();
-    let retrain_interval_secs = state.config.retrain_interval_secs.max(1);
-    let features_log_path = state.config.features_log_path.clone();
 
-    let trainer_state = state.clone();
-    let mut trainer_shutdown = shutdown_rx.clone();
-    handles.push(tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(retrain_interval_secs));
-        interval.tick().await;
-        loop {
-            tokio::select! {
-                _ = trainer_shutdown.changed() => break,
-                _ = trainer_state.retrain_notify.notified() => {},
-                _ = interval.tick() => {},
-            }
-            if let Err(err) = run_retrain_iteration(&trainer_state).await {
-                tracing::warn!(error = %err, "background retrain failed");
+    match state.config.mode {
+        ServiceMode::Standalone | ServiceMode::Central => {
+            let retrain_interval_secs = state.config.retrain_interval_secs.max(1);
+            let publish_interval_secs = state.config.snapshot_publish_interval_secs.max(1);
+            let features_log_path = state.config.features_log_path.clone();
+
+            let trainer_state = state.clone();
+            let mut trainer_shutdown = shutdown_rx.clone();
+            handles.push(tokio::spawn(async move {
+                let mut interval =
+                    tokio::time::interval(Duration::from_secs(retrain_interval_secs));
+                interval.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = trainer_shutdown.changed() => break,
+                        _ = trainer_state.retrain_notify.notified() => {},
+                        _ = interval.tick() => {},
+                    }
+                    if let Err(err) = run_retrain_iteration(&trainer_state).await {
+                        tracing::warn!(error = %err, "background retrain failed");
+                    }
+                }
+            }));
+
+            let pub_state = state.clone();
+            let mut pub_shutdown = shutdown_rx.clone();
+            handles.push(tokio::spawn(async move {
+                let mut interval =
+                    tokio::time::interval(Duration::from_secs(publish_interval_secs));
+                interval.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = pub_shutdown.changed() => break,
+                        _ = interval.tick() => {},
+                    }
+                    let needs_refresh = pub_state
+                        .published_snapshot
+                        .as_ref()
+                        .map(|slot| {
+                            slot.load().ingested_samples
+                                != pub_state.engine.status().ingested_samples
+                        })
+                        .unwrap_or(false);
+                    if needs_refresh {
+                        let refresh_state = pub_state.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            refresh_state.refresh_published_snapshot()
+                        })
+                        .await
+                        {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(err)) => {
+                                tracing::warn!(error = %err, "periodic snapshot publish failed");
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "periodic snapshot publish task panicked");
+                            }
+                        }
+                    }
+                }
+            }));
+
+            if let Some(log_path) = features_log_path {
+                let tailer_state = state;
+                let mut tailer_shutdown = shutdown_rx;
+                handles.push(tokio::spawn(async move {
+                    let mut ticker = tokio::time::interval(Duration::from_secs(2));
+                    loop {
+                        tokio::select! {
+                            _ = tailer_shutdown.changed() => break,
+                            _ = ticker.tick() => {},
+                        }
+                        if let Err(err) = run_tailer_iteration(&log_path, &tailer_state).await {
+                            tracing::warn!(
+                                path = %log_path.display(),
+                                error = %err,
+                                "file tailer poll error"
+                            );
+                        }
+                    }
+                }));
             }
         }
-    }));
+        ServiceMode::Sidecar => {
+            let Some(central_url) = state.config.central_url.clone() else {
+                tracing::error!(
+                    "sidecar mode missing central_url; background sync/forward disabled"
+                );
+                return handles;
+            };
+            let timeout = Duration::from_secs(state.config.http_client_timeout_secs.max(1));
+            let client = match CentralHttpClient::new(
+                central_url,
+                state.config.auth_token.clone(),
+                timeout,
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    tracing::error!(error = %err, "invalid sidecar central_url; background tasks disabled");
+                    return handles;
+                }
+            };
 
-    if let Some(log_path) = features_log_path {
-        let tailer_state = state;
-        handles.push(tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(2));
-            loop {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => break,
-                    _ = ticker.tick() => {},
-                }
-                if let Err(err) = run_tailer_iteration(&log_path, &tailer_state).await {
-                    tracing::warn!(
-                        path = %log_path.display(),
-                        error = %err,
-                        "file tailer poll error"
-                    );
-                }
+            if let Some(sidecar_engine) = state.engine.sidecar_engine().cloned() {
+                let sync_client = client.clone();
+                let cache_path = state.config.snapshot_cache_path.clone();
+                let poll_interval =
+                    Duration::from_secs(state.config.snapshot_poll_interval_secs.max(1));
+                let sync_counters = state.sync_counters.clone();
+                let sync_shutdown = shutdown_rx.clone();
+                handles.push(tokio::spawn(async move {
+                    run_snapshot_sync_loop(
+                        sync_client,
+                        sidecar_engine,
+                        cache_path,
+                        poll_interval,
+                        sync_counters,
+                        sync_shutdown,
+                    )
+                    .await;
+                }));
             }
-        }));
+
+            if let Some(log_path) = state.config.features_log_path.clone() {
+                let checkpoint_path = state.config.checkpoint_path.clone().unwrap_or_else(|| {
+                    std::env::temp_dir().join("starrocks-cost-predictor-checkpoint.json")
+                });
+                let fwd_cfg = ForwarderConfig {
+                    log_path,
+                    checkpoint_path,
+                    interval: Duration::from_millis(state.config.forward_interval_ms.max(100)),
+                    max_lines: state.config.forward_batch_max_lines.max(1),
+                    max_batch_bytes: state.config.forward_batch_max_bytes.max(64),
+                };
+                let fwd_counters = state.forward_counters.clone();
+                handles.push(tokio::spawn(async move {
+                    run_forwarder_loop(fwd_cfg, client, fwd_counters, shutdown_rx).await;
+                }));
+            }
+        }
     }
 
     handles
 }
 
-pub async fn serve_with_shutdown<F>(
-    listener: TcpListener,
+pub async fn serve_with_listeners<F>(
+    primary_listener: TcpListener,
+    admin_listener: Option<TcpListener>,
     state: Arc<AppState>,
     shutdown_signal: F,
 ) -> std::io::Result<()>
@@ -155,16 +262,45 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let bg_handles = spawn_background_tasks(state.clone(), shutdown_rx);
-    let app = build_router(state.clone());
+    let bg_handles = spawn_background_tasks(state.clone(), shutdown_rx.clone());
 
-    let res = axum::serve(NoDelayTcpListener(listener), app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal.await;
-            let _ = shutdown_tx.send(true);
-        })
-        .await;
+    let shutdown_tx_for_signal = shutdown_tx.clone();
+    tokio::spawn(async move {
+        shutdown_signal.await;
+        let _ = shutdown_tx_for_signal.send(true);
+    });
 
+    let res = if let Some(admin_tcp) = admin_listener {
+        let (primary_app, admin_app) = build_split_routers(state.clone());
+        let mut p_rx = shutdown_rx.clone();
+        let mut a_rx = shutdown_rx.clone();
+
+        let primary_srv = axum::serve(NoDelayTcpListener(primary_listener), primary_app)
+            .with_graceful_shutdown(async move {
+                if !*p_rx.borrow() {
+                    let _ = p_rx.changed().await;
+                }
+            });
+        let admin_srv = axum::serve(NoDelayTcpListener(admin_tcp), admin_app)
+            .with_graceful_shutdown(async move {
+                if !*a_rx.borrow() {
+                    let _ = a_rx.changed().await;
+                }
+            });
+        tokio::try_join!(primary_srv, admin_srv).map(|((), ())| ())
+    } else {
+        let app = build_router(state.clone());
+        let mut p_rx = shutdown_rx.clone();
+        axum::serve(NoDelayTcpListener(primary_listener), app)
+            .with_graceful_shutdown(async move {
+                if !*p_rx.borrow() {
+                    let _ = p_rx.changed().await;
+                }
+            })
+            .await
+    };
+
+    let _ = shutdown_tx.send(true);
     for handle in bg_handles {
         let _ = handle.await;
     }
@@ -179,6 +315,17 @@ where
     res
 }
 
+pub async fn serve_with_shutdown<F>(
+    listener: TcpListener,
+    state: Arc<AppState>,
+    shutdown_signal: F,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    serve_with_listeners(listener, None, state, shutdown_signal).await
+}
+
 pub async fn run_with_config<F>(
     config: AppConfig,
     shutdown_signal: F,
@@ -186,14 +333,35 @@ pub async fn run_with_config<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    config
+        .validate()
+        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+
+    let mode = config.mode;
     let bind_addr = config.bind_addr.clone();
+    let admin_bind_addr = config.admin_bind_addr.clone();
     let state = Arc::new(AppState::new(config)?);
-    let tcp_listener = TcpListener::bind(&bind_addr).await?;
+
+    let primary_listener = TcpListener::bind(&bind_addr).await?;
+    let admin_listener = match admin_bind_addr {
+        Some(ref addr) => {
+            let l = TcpListener::bind(addr).await?;
+            tracing::info!(
+                mode = mode.as_str(),
+                admin_bind_addr = %addr,
+                "Admin/metrics listener bound with TCP_NODELAY enabled"
+            );
+            Some(l)
+        }
+        None => None,
+    };
+
     tracing::info!(
+        mode = mode.as_str(),
         bind_addr = %bind_addr,
         "StarRocks Cost Prediction Service listening with TCP_NODELAY enabled"
     );
-    serve_with_shutdown(tcp_listener, state, shutdown_signal).await?;
+    serve_with_listeners(primary_listener, admin_listener, state, shutdown_signal).await?;
     Ok(())
 }
 
@@ -305,10 +473,10 @@ mod tests {
         assert!(report.promoted);
         assert_eq!(report.model_version, 1);
 
-        // Exercise background tasks spawn + notify + clean shutdown
+        // Exercise background tasks spawn + notify + clean shutdown (retrain + snapshot publisher + tailer)
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let handles = spawn_background_tasks(state.clone(), shutdown_rx);
-        assert_eq!(handles.len(), 2);
+        assert_eq!(handles.len(), 3);
 
         state.retrain_notify.notify_one();
         tokio::time::sleep(Duration::from_millis(50)).await;
